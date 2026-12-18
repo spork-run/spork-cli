@@ -1,6 +1,7 @@
 # `@spork-run/cli`
 
 [![CI](https://github.com/spork-run/spork-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/spork-run/spork-cli/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/%40spork-run%2Fcli?color=2557d6)](https://www.npmjs.com/package/@spork-run/cli)
 [![Zero 3rd-party deps](https://img.shields.io/badge/3rd--party%20deps-0-2557d6.svg)](https://spork.run/sdk/cli)
 [![Node 20+](https://img.shields.io/badge/node-20%2B%20%C2%B7%20stdin%20pipes-141413.svg)](https://spork.run/sdk/cli)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](./LICENSE)
@@ -27,6 +28,8 @@ npm install -g @spork-run/cli
 # or run in CI without prompting:
 npx -y @spork-run/cli balance
 ```
+
+Published on [npm](https://www.npmjs.com/package/@spork-run/cli) · Full docs at [spork.run/sdk/cli](https://spork.run/sdk/cli)
 
 ## Authentication
 
