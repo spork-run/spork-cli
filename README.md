@@ -1,5 +1,16 @@
 # `@spork-run/cli`
 
+[![CI](https://github.com/spork-run/spork-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/spork-run/spork-cli/actions/workflows/ci.yml)
+[![Zero 3rd-party deps](https://img.shields.io/badge/3rd--party%20deps-0-2557d6.svg)](https://spork.run/sdk/cli)
+[![Node 20+](https://img.shields.io/badge/node-20%2B%20%C2%B7%20stdin%20pipes-141413.svg)](https://spork.run/sdk/cli)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](./LICENSE)
+
+<p>
+  <a href="https://spork.run/sdk/cli">
+    <img src="https://spork.run/og/sdk-cli.png" alt="Spork CLI (@spork-run/cli)" width="720" />
+  </a>
+</p>
+
 Fast command-line tool for the [Spork API](https://spork.run) built for shell scripts, GitHub Actions CI, and AI coding agents (Claude Code, Codex, Cursor, Gemini CLI). Capture **website screenshots**, pipe **HTML over stdin to PDF**, convert **URLs to LLM-ready Markdown or structured JSON**, strip **image backgrounds**, optimize images to **WebP/AVIF**, transcribe audio to **SRT/VTT captions (Whisper)**, and generate **FLUX.2 images** from your terminal with no local Puppeteer, FFmpeg, or ML models.
 
 Built on Node 20+'s standard `util.parseArgs` with zero third-party runtime dependencies beyond [`@spork-run/sdk`](https://www.npmjs.com/package/@spork-run/sdk):
