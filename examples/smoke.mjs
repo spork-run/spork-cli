@@ -81,6 +81,38 @@ try {
   assert.equal(purged.purged, true);
   console.log('9. delete:', purged);
 
+  const cutoutOut = join(tmp, 'cutout.png');
+  run(['bg-remove', 'https://spork.run/samples/lamp.jpg', '--no-store', '-o', cutoutOut]);
+  const cutoutBytes = readFileSync(cutoutOut);
+  assert.equal(cutoutBytes[0], 0x89);
+  assert.equal(cutoutBytes[1], 0x50);
+  console.log('10. bg-remove:', { bytes: cutoutBytes.length });
+
+  const srt = run(['transcribe', 'https://spork.run/samples/jfk-moon.mp3', '--format', 'srt']);
+  assert.ok(srt.includes('-->'), 'expected SRT timestamps');
+  console.log('11. transcribe (SRT):', { chars: srt.length });
+
+  const extracted = JSON.parse(
+    run([
+      'extract',
+      'https://example.com',
+      '--schema',
+      '{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}',
+    ]),
+  );
+  assert.ok(extracted && typeof extracted === 'object');
+  console.log('12. extract:', extracted);
+
+  if (bal.tier !== 'free') {
+    const genOut = join(tmp, 'flux.png');
+    run(['generate', 'minimalist yellow spork icon on white background', '--model', 'klein-4b', '--aspect-ratio', '1:1', '--no-store', '-o', genOut]);
+    const genBytes = readFileSync(genOut);
+    assert.ok(genBytes.length > 500);
+    console.log('13. generate (FLUX.2):', { bytes: genBytes.length });
+  } else {
+    console.log('13. generate (FLUX.2): skipped on tier=free');
+  }
+
   console.log('ALL LIVE CLI SMOKE CHECKS PASSED');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
