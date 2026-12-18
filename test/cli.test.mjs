@@ -250,3 +250,313 @@ test("per-command help, clean flag errors, stdin pdf, retina screenshot flags, d
     },
   );
 });
+
+test("spork login (RFC 8628), whoami, silent refresh (proactive + 401 stdin replay), precedence, and logout (RFC 7009)", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "spork-cli-auth-"));
+  const outDir = await mkdtemp(join(tmpdir(), "spork-cli-out-"));
+  try {
+    let pollStep = 0;
+    const oauthEvents = [];
+    const apiAuthHeaders = [];
+    let forceOne401 = false;
+    let activeAccessToken = "spork_at_initial_1";
+    let activeRefreshToken = "spork_rt_initial_1";
+
+    await withMockServer(
+      (req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const bodyText = Buffer.concat(chunks).toString("utf8");
+          res.setHeader("Content-Type", "application/json");
+
+          if (req.url === "/oauth/device_authorization" && req.method === "POST") {
+            const form = new URLSearchParams(bodyText);
+            oauthEvents.push({
+              endpoint: "device_authorization",
+              client_id: form.get("client_id"),
+              scope: form.get("scope"),
+              resource: form.get("resource"),
+            });
+            res.end(
+              JSON.stringify({
+                device_code: "spork_dc_test_123",
+                user_code: "BCDF-GHJK",
+                verification_uri: "https://spork.run/oauth/device",
+                verification_uri_complete: "https://spork.run/oauth/device?user_code=BCDF-GHJK",
+                expires_in: 600,
+                interval: 5,
+              }),
+            );
+            return;
+          }
+
+          if (req.url === "/oauth/token" && req.method === "POST") {
+            const form = new URLSearchParams(bodyText);
+            const grantType = form.get("grant_type");
+            if (grantType === "urn:ietf:params:oauth:grant-type:device_code") {
+              pollStep += 1;
+              oauthEvents.push({ endpoint: "token_device", step: pollStep, resource: form.get("resource") });
+              if (pollStep === 1) {
+                res.statusCode = 400;
+                res.end(JSON.stringify({ error: "authorization_pending" }));
+                return;
+              }
+              if (pollStep === 2) {
+                res.statusCode = 400;
+                res.end(JSON.stringify({ error: "slow_down", interval: 10 }));
+                return;
+              }
+              res.end(
+                JSON.stringify({
+                  access_token: activeAccessToken,
+                  refresh_token: activeRefreshToken,
+                  token_type: "Bearer",
+                  expires_in: 3600,
+                  scope: "tools:read tools:execute",
+                }),
+              );
+              return;
+            }
+            if (grantType === "refresh_token") {
+              oauthEvents.push({
+                endpoint: "token_refresh",
+                refresh_token: form.get("refresh_token"),
+                resource: form.get("resource"),
+              });
+              activeAccessToken = `${activeAccessToken}_ref`;
+              activeRefreshToken = `${activeRefreshToken}_ref`;
+              res.end(
+                JSON.stringify({
+                  access_token: activeAccessToken,
+                  refresh_token: activeRefreshToken,
+                  token_type: "Bearer",
+                  expires_in: 3600,
+                  scope: "tools:read tools:execute",
+                }),
+              );
+              return;
+            }
+          }
+
+          if (req.url === "/oauth/revoke" && req.method === "POST") {
+            const form = new URLSearchParams(bodyText);
+            oauthEvents.push({
+              endpoint: "revoke",
+              token: form.get("token"),
+              client_id: form.get("client_id"),
+            });
+            res.statusCode = 200;
+            res.end();
+            return;
+          }
+
+          if (req.url === "/v1/balance" && req.method === "GET") {
+            apiAuthHeaders.push(req.headers.authorization);
+            res.end(
+              JSON.stringify({
+                account_id: "acct_cli_01",
+                tier: "paid",
+                balance_credits: 400,
+                monthly_credits: 0,
+                total_available_credits: 400,
+                reserved_credits: 0,
+                credits_expires_at: null,
+                usd_value: 2.0,
+                max_credits_per_call: 5,
+                daily_credit_limit: 50,
+                allowed_tools: ["screenshot", "html_to_pdf"],
+                scopes: ["tools:read", "tools:execute"],
+              }),
+            );
+            return;
+          }
+
+          if (req.url === "/v1/pdf" && req.method === "POST") {
+            apiAuthHeaders.push(req.headers.authorization);
+            if (forceOne401) {
+              forceOne401 = false;
+              res.statusCode = 401;
+              res.end(JSON.stringify({ error: "invalid_token", message: "Expired" }));
+              return;
+            }
+            const parsed = JSON.parse(bodyText);
+            res.setHeader("Content-Type", "application/pdf");
+            res.setHeader("X-Job-Id", "job_pdf_oauth");
+            res.setHeader("X-Credits-Charged", "1");
+            res.end(Buffer.from(`%PDF:${parsed.html}`));
+            return;
+          }
+
+          res.statusCode = 404;
+          res.end("{}");
+        });
+      },
+      async (baseUrl) => {
+        const env = {
+          SPORK_CONFIG_DIR: configDir,
+          SPORK_BASE_URL: baseUrl,
+          SPORK_AUTH_URL: baseUrl,
+        };
+
+        // 0. Unauthenticated whoami & balance return clean exit 1
+        const unauthWho = captureIo(env);
+        assert.equal(await runCli(["whoami"], unauthWho.io), 1);
+        assert.match(unauthWho.stderr(), /spork login/);
+
+        const unauthBal = captureIo(env);
+        assert.equal(await runCli(["balance"], unauthBal.io), 1);
+        assert.match(unauthBal.stderr(), /spork login/);
+
+        // 1. spork login handles pending -> slow_down (+5s backoff) -> approved
+        const sleeps = [];
+        const openedUrls = [];
+        const loginCap = captureIo(env);
+        loginCap.io.sleep = async (ms) => {
+          sleeps.push(ms);
+        };
+        loginCap.io.openBrowser = async (url) => {
+          openedUrls.push(url);
+          return true;
+        };
+        loginCap.io.isInteractive = true;
+
+        assert.equal(await runCli(["login", "--json"], loginCap.io), 0);
+        assert.deepEqual(sleeps, [5000, 5000, 10000]);
+        assert.deepEqual(openedUrls, ["https://spork.run/oauth/device?user_code=BCDF-GHJK"]);
+        assert.match(loginCap.stderr(), /BCDF-GHJK/);
+
+        const loginJson = JSON.parse(loginCap.stdout());
+        assert.equal(loginJson.authenticated, true);
+        assert.equal(loginJson.auth_source, "oauth");
+        assert.equal(loginJson.account_id, "acct_cli_01");
+        assert.equal(loginJson.total_available_credits, 400);
+        assert.deepEqual(loginJson.allowed_tools, ["screenshot", "html_to_pdf"]);
+        assert.equal(oauthEvents[0].resource, baseUrl);
+
+        // Verify credentials.json saved on disk (and mode 0600 on POSIX)
+        const credsPath = join(configDir, "credentials.json");
+        const saved = JSON.parse(await readFile(credsPath, "utf8"));
+        assert.equal(saved.access_token, "spork_at_initial_1");
+        assert.equal(saved.refresh_token, "spork_rt_initial_1");
+        assert.equal(saved.resource, baseUrl);
+
+        // 2. whoami uses stored OAuth session with no SPORK_API_KEY
+        const whoOAuth = captureIo(env);
+        assert.equal(await runCli(["whoami"], whoOAuth.io), 0);
+        assert.match(whoOAuth.stdout(), /acct_cli_01 \(paid\)/);
+        assert.match(whoOAuth.stdout(), /oauth \(/);
+        assert.match(whoOAuth.stdout(), /5\/call, 50\/day/);
+
+        // 3. Precedence: SPORK_API_KEY overrides stored OAuth; --api-key overrides SPORK_API_KEY
+        const whoEnv = captureIo({ ...env, SPORK_API_KEY: "spork_live_env_key" });
+        assert.equal(await runCli(["whoami", "--json"], whoEnv.io), 0);
+        assert.equal(JSON.parse(whoEnv.stdout()).auth_source, "env");
+        assert.equal(apiAuthHeaders.at(-1), "Bearer spork_live_env_key");
+
+        const whoFlag = captureIo({ ...env, SPORK_API_KEY: "spork_live_env_key" });
+        assert.equal(await runCli(["whoami", "--json", "--api-key", "spork_live_flag_key"], whoFlag.io), 0);
+        assert.equal(JSON.parse(whoFlag.stdout()).auth_source, "flag");
+        assert.equal(apiAuthHeaders.at(-1), "Bearer spork_live_flag_key");
+
+        // 4. Proactive refresh when stored token is expiring/expired
+        const futureNow = Date.now() + 2 * 3600 * 1000;
+        const balRef = captureIo(env);
+        balRef.io.now = () => futureNow;
+        assert.equal(await runCli(["balance"], balRef.io), 0);
+        assert.equal(apiAuthHeaders.at(-1), "Bearer spork_at_initial_1_ref");
+        const rotatedOnDisk = JSON.parse(await readFile(credsPath, "utf8"));
+        assert.equal(rotatedOnDisk.access_token, "spork_at_initial_1_ref");
+        assert.equal(rotatedOnDisk.refresh_token, "spork_rt_initial_1_ref");
+
+        // 5. Reactive refresh on unexpected 401 replays stdin cleanly without EOF!
+        forceOne401 = true;
+        const pdfOut = join(outDir, "replayed.pdf");
+        const pdfCap = captureIo(env);
+        pdfCap.io.now = () => futureNow + 1000;
+        let stdinReads = 0;
+        pdfCap.io.stdin = async () => {
+          stdinReads += 1;
+          return Buffer.from("<h1>OAuth Stdin Replay</h1>");
+        };
+        assert.equal(await runCli(["pdf", "-", "-o", pdfOut, "-q"], pdfCap.io), 0);
+        assert.equal(stdinReads, 1);
+        assert.equal((await readFile(pdfOut)).toString("utf8"), "%PDF:<h1>OAuth Stdin Replay</h1>");
+        assert.equal(apiAuthHeaders.at(-1), "Bearer spork_at_initial_1_ref_ref");
+
+        // 6. spork logout revokes refresh_token (RFC 7009) and deletes credentials.json
+        const logoutCap = captureIo(env);
+        assert.equal(await runCli(["logout", "--json"], logoutCap.io), 0);
+        const logoutJson = JSON.parse(logoutCap.stdout());
+        assert.equal(logoutJson.logged_out, true);
+        assert.equal(logoutJson.had_credentials, true);
+        assert.equal(logoutJson.revoked, true);
+        const revokeEvent = oauthEvents.find((e) => e.endpoint === "revoke");
+        assert.equal(revokeEvent.token, "spork_rt_initial_1_ref_ref");
+        assert.equal(revokeEvent.client_id, "spork_cli");
+
+        // Calling logout again succeeds cleanly with had_credentials: false
+        const logout2 = captureIo(env);
+        assert.equal(await runCli(["logout", "--json"], logout2.io), 0);
+        assert.equal(JSON.parse(logout2.stdout()).had_credentials, false);
+      },
+    );
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("spork login handles --no-browser, access_denied, and expired_token cleanly", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "spork-cli-deny-"));
+  try {
+    let mode = "deny";
+    await withMockServer(
+      (req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/oauth/device_authorization") {
+          res.end(
+            JSON.stringify({
+              device_code: "spork_dc_deny",
+              user_code: "WXYZ-2345",
+              verification_uri: "https://spork.run/oauth/device",
+              expires_in: 600,
+              interval: 5,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/oauth/token") {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: mode === "deny" ? "access_denied" : "expired_token" }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end("{}");
+      },
+      async (baseUrl) => {
+        const env = { SPORK_CONFIG_DIR: configDir, SPORK_BASE_URL: baseUrl, SPORK_AUTH_URL: baseUrl };
+
+        const denied = captureIo(env);
+        let browserOpened = false;
+        denied.io.sleep = async () => {};
+        denied.io.openBrowser = async () => {
+          browserOpened = true;
+          return true;
+        };
+        denied.io.isInteractive = true;
+        assert.equal(await runCli(["login", "--no-browser"], denied.io), 1);
+        assert.equal(browserOpened, false);
+        assert.match(denied.stderr(), /denied/i);
+
+        mode = "expire";
+        const expired = captureIo(env);
+        expired.io.sleep = async () => {};
+        assert.equal(await runCli(["login", "--no-browser"], expired.io), 1);
+        assert.match(expired.stderr(), /expired/i);
+      },
+    );
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});

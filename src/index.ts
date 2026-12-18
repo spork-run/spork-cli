@@ -5,6 +5,7 @@ import {
   SporkApiError,
   SporkClient,
   type GenerateImageRequest,
+  type GetBalanceResponse,
   type JobStatus,
   type RemoveBackgroundRequest,
   type ScreenshotWebsiteRequest,
@@ -12,6 +13,21 @@ import {
   type TranscribeAudioRequest,
   type TransformImageRequest,
 } from "@spork-run/sdk";
+import {
+  DEFAULT_API_BASE_URL,
+  DEFAULT_AUTH_ORIGIN,
+  defaultOpenBrowser,
+  getCredentialsPath,
+  normalizeLoginScope,
+  refreshStoredCredentials,
+  resolveAuth,
+  revokeStoredSession,
+  runDeviceLogin,
+  type AuthRuntime,
+  type ResolvedAuth,
+} from "./auth.js";
+
+export { getCredentialsPath, type StoredOAuthCredentials } from "./auth.js";
 
 export const CLI_VERSION = "0.1.0";
 
@@ -20,6 +36,11 @@ export interface CliIo {
   stderr: (chunk: string) => void;
   stdin?: () => Promise<Uint8Array>;
   env?: NodeJS.ProcessEnv;
+  fetch?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  openBrowser?: (url: string) => Promise<boolean>;
+  isInteractive?: boolean;
 }
 
 async function readProcessStdin(): Promise<Uint8Array> {
@@ -63,6 +84,36 @@ interface CommandSpec {
 }
 
 const COMMANDS: Record<string, CommandSpec> = {
+  login: {
+    usage: "spork login [--no-browser] [--scope <execute|read>] [--auth-url <url>]",
+    summary: "Sign in via browser (RFC 8628 device flow with per-tool caps)",
+    options: {
+      "no-browser": { type: "boolean" },
+      scope: { type: "string" },
+      "auth-url": { type: "string" },
+    },
+    flagsHelp: [
+      "--no-browser                Print the approval URL instead of opening a browser",
+      "--scope <execute|read>      Requested scope (default: execute = tools:read tools:execute)",
+      "--auth-url <url>            OAuth server origin (defaults to SPORK_AUTH_URL or https://mcp.spork.run)",
+    ],
+  },
+  logout: {
+    usage: "spork logout [--auth-url <url>]",
+    summary: "Revoke stored OAuth session (RFC 7009) and clear local credentials",
+    options: {
+      "auth-url": { type: "string" },
+    },
+    flagsHelp: [
+      "--auth-url <url>            Override OAuth server origin for revocation",
+    ],
+  },
+  whoami: {
+    usage: "spork whoami [--json]",
+    summary: "Show active auth source, workspace, balance, and tool caps",
+    options: {},
+    flagsHelp: [],
+  },
   balance: {
     usage: "spork balance [-o file]",
     summary: "Check credit balance, tier, and workspace limits",
@@ -346,7 +397,7 @@ Global options:
   -q, --quiet                       Suppress informational stderr messages
       --no-store                    Skip R2 artifact retention (store: false)
       --timeout <ms>                Request timeout in milliseconds (default 60000)
-      --api-key <key>               API key (defaults to SPORK_API_KEY)
+      --api-key <key>               API key (overrides SPORK_API_KEY and 'spork login' session)
       --base-url <url>              API base URL (defaults to SPORK_BASE_URL)
       --idempotency-key <key>       Explicit Idempotency-Key header
   -h, --help                        Show help
@@ -372,7 +423,7 @@ function renderCommandHelp(name: string, spec: CommandSpec): string {
     "  -q, --quiet                 Suppress informational stderr messages",
     "      --no-store              Skip R2 storage (store: false)",
     "      --timeout <ms>          Request timeout in ms (default 60000)",
-    "      --api-key <key>         API key (defaults to SPORK_API_KEY)",
+    "      --api-key <key>         API key (overrides SPORK_API_KEY and 'spork login' session)",
     "      --idempotency-key <key> Explicit Idempotency-Key header",
   );
   return `${lines.join("\n")}\n`;
@@ -613,32 +664,225 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       io.stderr(`Usage: ${spec.usage}\n`);
       return 1;
     }
-    if (["balance", "usage", "jobs"].includes(command)) {
+    if (["balance", "usage", "jobs", "login", "logout", "whoami"].includes(command)) {
       assertMaxPositionals(rest, 0, spec.usage);
     }
 
     await ensureOutDirWritable(outPath);
 
-    const apiKey = (values["api-key"] as string | undefined) ?? env.SPORK_API_KEY;
-    const baseUrl = (values["base-url"] as string | undefined) ?? env.SPORK_BASE_URL;
+    const runtime: AuthRuntime = {
+      env,
+      fetchFn: io.fetch ?? fetch,
+      sleep: io.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+      now: io.now ?? (() => Date.now()),
+      openBrowser: io.openBrowser ?? defaultOpenBrowser,
+      isInteractive: io.isInteractive ?? Boolean(process.stdout.isTTY),
+    };
+
+    const explicitBaseUrl = (values["base-url"] as string | undefined) ?? env.SPORK_BASE_URL;
     const timeoutMs = parseIntOpt(values.timeout, "timeout");
 
-    const client = new SporkClient({
-      apiKey,
-      ...(baseUrl ? { baseUrl } : {}),
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      autoIdempotencyKey: true,
-    });
+    const buildClient = (token: string, resolvedBaseUrl?: string) =>
+      new SporkClient({
+        apiKey: token,
+        ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(io.fetch ? { fetchImpl: io.fetch } : {}),
+        autoIdempotencyKey: true,
+      });
 
-    switch (command) {
+    // Handle auth lifecycle commands before general credential resolution
+    if (command === "login") {
+      const authOrigin =
+        (values["auth-url"] as string | undefined) ??
+        env.SPORK_AUTH_URL ??
+        DEFAULT_AUTH_ORIGIN;
+      const resource = (explicitBaseUrl ?? DEFAULT_API_BASE_URL).replace(/\/+$/, "");
+      const scope = normalizeLoginScope(values.scope as string | undefined);
+      const { credentials, credentialsPath } = await runDeviceLogin(
+        {
+          authOrigin,
+          resource,
+          scope,
+          noBrowser: Boolean(values["no-browser"]),
+          quiet,
+          asJson,
+          stderr: io.stderr,
+        },
+        runtime,
+      );
+      let balance: GetBalanceResponse | null = null;
+      try {
+        balance = await buildClient(credentials.access_token, resource).getBalance();
+      } catch {
+        // Credentials are already saved; continue without failing login
+      }
+      if (asJson) {
+        await emitJson(
+          {
+            authenticated: true,
+            auth_source: "oauth",
+            resource: credentials.resource,
+            scope: credentials.scope,
+            expires_at: credentials.expires_at,
+            credentials_path: credentialsPath,
+            ...(balance ? {
+              account_id: balance.account_id,
+              tier: balance.tier,
+              total_available_credits: balance.total_available_credits,
+              usd_value: balance.usd_value,
+              allowed_tools: balance.allowed_tools ?? null,
+              max_credits_per_call: balance.max_credits_per_call,
+              daily_credit_limit: balance.daily_credit_limit,
+            } : {}),
+          },
+          outPath,
+          io,
+        );
+      } else {
+        const lines: string[] = [];
+        if (balance) {
+          lines.push(
+            `Signed in to Spork workspace ${balance.account_id} (${balance.tier}, ${balance.total_available_credits} credits available).`,
+          );
+          if (balance.allowed_tools && balance.allowed_tools.length > 0) {
+            lines.push(`Allowed tools: ${balance.allowed_tools.join(", ")}`);
+          }
+          const caps: string[] = [];
+          if (balance.max_credits_per_call !== null) caps.push(`${balance.max_credits_per_call}/call`);
+          if (balance.daily_credit_limit !== null) caps.push(`${balance.daily_credit_limit}/day`);
+          if (caps.length > 0) {
+            lines.push(`Spend caps: ${caps.join(", ")}`);
+          }
+        } else {
+          lines.push(`Signed in to Spork (${credentials.resource}).`);
+        }
+        lines.push(`Credentials saved to ${credentialsPath}`);
+        await emitOutput(outPath, `${lines.join("\n")}\n`, io);
+      }
+      return 0;
+    }
+
+    if (command === "logout") {
+      const authOriginOverride = (values["auth-url"] as string | undefined) ?? env.SPORK_AUTH_URL;
+      const result = await revokeStoredSession(authOriginOverride, runtime);
+      if (asJson) {
+        await emitJson(
+          {
+            logged_out: true,
+            had_credentials: result.hadCredentials,
+            revoked: result.revoked,
+            credentials_path: result.credentialsPath,
+          },
+          outPath,
+          io,
+        );
+      } else if (!result.hadCredentials) {
+        await emitOutput(outPath, "Already logged out (no stored credentials found).\n", io);
+      } else if (result.revoked) {
+        await emitOutput(
+          outPath,
+          `Revoked Spork CLI session and removed ${result.credentialsPath}\n`,
+          io,
+        );
+      } else {
+        await emitOutput(
+          outPath,
+          `Removed local credentials at ${result.credentialsPath} (remote revocation could not be reached).\n`,
+          io,
+        );
+      }
+      return 0;
+    }
+
+    // Memoize stdin so an automatic 401 token refresh + retry never re-reads EOF on piped input
+    let cachedStdin: Promise<Uint8Array> | null = null;
+    const rawStdin = io.stdin ?? readProcessStdin;
+    const safeIo: CliIo = {
+      ...io,
+      stdin: () => {
+        if (!cachedStdin) cachedStdin = rawStdin();
+        return cachedStdin;
+      },
+    };
+
+    const flagApiKey = values["api-key"] as string | undefined;
+    let auth: ResolvedAuth | null = await resolveAuth(
+      { flagApiKey, allowUnauthenticated: command === "whoami" },
+      runtime,
+    );
+
+    if (command === "whoami" && !auth) {
+      const credsPath = getCredentialsPath(env);
+      if (asJson) {
+        await emitJson({ authenticated: false, credentials_path: credsPath }, outPath, io);
+      } else {
+        io.stderr("Not logged in. Run 'spork login' or set SPORK_API_KEY.\n");
+      }
+      return 1;
+    }
+
+    const executeWithClient = async (activeAuth: ResolvedAuth): Promise<number> => {
+      const effectiveBaseUrl = explicitBaseUrl ?? activeAuth.credentials?.resource;
+      const client = buildClient(activeAuth.token, effectiveBaseUrl);
+      const ioRef = safeIo;
+
+      if (command === "whoami") {
+        const balance = await client.getBalance();
+        if (asJson) {
+          await emitJson(
+            {
+              authenticated: true,
+              auth_source: activeAuth.source,
+              ...(activeAuth.credentials
+                ? {
+                    token_expires_at: activeAuth.credentials.expires_at,
+                    credentials_path: activeAuth.credentialsPath,
+                  }
+                : {}),
+              ...balance,
+            },
+            outPath,
+            ioRef,
+          );
+        } else {
+          const sourceLabel =
+            activeAuth.source === "flag"
+              ? "--api-key flag"
+              : activeAuth.source === "env"
+                ? "SPORK_API_KEY"
+                : `oauth (${activeAuth.credentialsPath}, expires ${activeAuth.credentials?.expires_at})`;
+          const toolsLabel =
+            balance.allowed_tools && balance.allowed_tools.length > 0
+              ? balance.allowed_tools.join(", ")
+              : "all";
+          const caps: string[] = [];
+          if (balance.max_credits_per_call !== null) caps.push(`${balance.max_credits_per_call}/call`);
+          if (balance.daily_credit_limit !== null) caps.push(`${balance.daily_credit_limit}/day`);
+          const lines = [
+            `Workspace:  ${balance.account_id} (${balance.tier})`,
+            `Auth:       ${sourceLabel}`,
+            `Balance:    ${balance.total_available_credits} credits ($${balance.usd_value.toFixed(2)})`,
+            `Scopes:     ${balance.scopes.join(", ")}`,
+            `Tools:      ${toolsLabel}`,
+          ];
+          if (caps.length > 0) {
+            lines.push(`Caps:       ${caps.join(", ")}`);
+          }
+          await emitOutput(outPath, `${lines.join("\n")}\n`, ioRef);
+        }
+        return 0;
+      }
+
+      switch (command) {
       case "balance": {
-        await emitJson(await client.getBalance(), outPath, io);
+        await emitJson(await client.getBalance(), outPath, ioRef);
         return 0;
       }
 
       case "usage": {
         const days = parseIntOpt(values.days, "days") ?? 30;
-        await emitJson(await client.getUsage(days), outPath, io);
+        await emitJson(await client.getUsage(days), outPath, ioRef);
         return 0;
       }
 
@@ -653,7 +897,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           full_page: values["full-page"] as boolean | undefined,
           transparent_background: values.transparent as boolean | undefined,
         });
-        await emitJson(res, outPath, io);
+        await emitJson(res, outPath, ioRef);
         return 0;
       }
 
@@ -661,7 +905,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const target = rest[0]!;
         const input = isHttpUrl(target)
           ? { url: target }
-          : { html: await readTextTarget(target, io) };
+          : { html: await readTextTarget(target, ioRef) };
         const dpr = parseIntOpt(values["device-scale-factor"] ?? values.dpr, "device-scale-factor");
         const params: ScreenshotWebsiteRequest = {
           ...input,
@@ -684,14 +928,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         };
         if (outPath) {
           const bin = await client.screenshotBinary(params, callOpts);
-          await emitOutput(outPath, bin.bytes, io);
+          await emitOutput(outPath, bin.bytes, ioRef);
           if (asJson && outPath !== "-") {
-            io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+            ioRef.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
           } else if (outPath !== "-") {
             logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
           }
         } else {
-          await emitJson(await client.screenshot(params, callOpts), undefined, io);
+          await emitJson(await client.screenshot(params, callOpts), undefined, ioRef);
         }
         return 0;
       }
@@ -711,9 +955,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           callOpts,
         );
         if (asJson) {
-          await emitJson(res, outPath, io);
+          await emitJson(res, outPath, ioRef);
         } else {
-          await emitOutput(outPath, res.markdown, io);
+          await emitOutput(outPath, res.markdown, ioRef);
         }
         return 0;
       }
@@ -722,7 +966,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const url = rest[0]!;
         const rawSchema = String(values.schema);
         const schemaText = rawSchema === "-"
-          ? await readTextTarget("-", io)
+          ? await readTextTarget("-", ioRef)
           : rawSchema.startsWith("@")
             ? await readFile(rawSchema.slice(1), "utf8")
             : rawSchema;
@@ -738,7 +982,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           },
           callOpts,
         );
-        await emitJson(asJson ? res : res.data, outPath, io);
+        await emitJson(asJson ? res : res.data, outPath, ioRef);
         return 0;
       }
 
@@ -746,7 +990,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const target = rest[0]!;
         const input = isHttpUrl(target)
           ? { url: target }
-          : { html: await readTextTarget(target, io) };
+          : { html: await readTextTarget(target, ioRef) };
         const params = {
           ...input,
           format: values.format as string | undefined,
@@ -759,14 +1003,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         };
         if (outPath) {
           const bin = await client.htmlToPdfBinary(params, callOpts);
-          await emitOutput(outPath, bin.bytes, io);
+          await emitOutput(outPath, bin.bytes, ioRef);
           if (asJson && outPath !== "-") {
-            io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+            ioRef.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
           } else if (outPath !== "-") {
             logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
           }
         } else {
-          await emitJson(await client.htmlToPdf(params, callOpts), undefined, io);
+          await emitJson(await client.htmlToPdf(params, callOpts), undefined, ioRef);
         }
         return 0;
       }
@@ -785,32 +1029,32 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         if (isHttpUrl(target)) {
           if (outPath) {
             const bin = await client.removeBackgroundBinary({ image_url: target, ...shared }, callOpts);
-            await emitOutput(outPath, bin.bytes, io);
+            await emitOutput(outPath, bin.bytes, ioRef);
             if (asJson && outPath !== "-") {
-              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+              ioRef.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
             } else if (outPath !== "-") {
               logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            await emitJson(await client.removeBackground({ image_url: target, ...shared }, callOpts), undefined, io);
+            await emitJson(await client.removeBackground({ image_url: target, ...shared }, callOpts), undefined, ioRef);
           }
         } else {
           const fileInput = await readBinaryTarget(
             target,
             values.filename as string | undefined,
             values["content-type"] as string | undefined,
-            io,
+            ioRef,
           );
           if (outPath) {
             const bin = await client.removeBackgroundFileBinary(fileInput, shared, callOpts);
-            await emitOutput(outPath, bin.bytes, io);
+            await emitOutput(outPath, bin.bytes, ioRef);
             if (asJson && outPath !== "-") {
-              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+              ioRef.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
             } else if (outPath !== "-") {
               logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            await emitJson(await client.removeBackgroundFile(fileInput, shared, callOpts), undefined, io);
+            await emitJson(await client.removeBackgroundFile(fileInput, shared, callOpts), undefined, ioRef);
           }
         }
         return 0;
@@ -831,32 +1075,32 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         if (isHttpUrl(target)) {
           if (outPath) {
             const bin = await client.imageTransformBinary({ image_url: target, ...shared }, callOpts);
-            await emitOutput(outPath, bin.bytes, io);
+            await emitOutput(outPath, bin.bytes, ioRef);
             if (asJson && outPath !== "-") {
-              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+              ioRef.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
             } else if (outPath !== "-") {
               logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            await emitJson(await client.imageTransform({ image_url: target, ...shared }, callOpts), undefined, io);
+            await emitJson(await client.imageTransform({ image_url: target, ...shared }, callOpts), undefined, ioRef);
           }
         } else {
           const fileInput = await readBinaryTarget(
             target,
             values.filename as string | undefined,
             values["content-type"] as string | undefined,
-            io,
+            ioRef,
           );
           if (outPath) {
             const bin = await client.imageTransformFileBinary(fileInput, shared, callOpts);
-            await emitOutput(outPath, bin.bytes, io);
+            await emitOutput(outPath, bin.bytes, ioRef);
             if (asJson && outPath !== "-") {
-              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+              ioRef.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
             } else if (outPath !== "-") {
               logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            await emitJson(await client.imageTransformFile(fileInput, shared, callOpts), undefined, io);
+            await emitJson(await client.imageTransformFile(fileInput, shared, callOpts), undefined, ioRef);
           }
         }
         return 0;
@@ -882,13 +1126,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               { audio_url: target, ...shared, response_format: fmt as "text" | "srt" | "vtt" },
               callOpts,
             );
-            await emitOutput(outPath, raw.text, io);
+            await emitOutput(outPath, raw.text, ioRef);
           } else {
             const res = await client.transcribe({ audio_url: target, ...shared }, callOpts);
             if (wantJsonOutput) {
-              await emitJson(res, outPath, io);
+              await emitJson(res, outPath, ioRef);
             } else {
-              await emitOutput(outPath, res.text, io);
+              await emitOutput(outPath, res.text, ioRef);
             }
           }
         } else {
@@ -896,7 +1140,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
             target,
             values.filename as string | undefined,
             values["content-type"] as string | undefined,
-            io,
+            ioRef,
           );
           if (wantRaw) {
             const raw = await client.transcribeFileRaw(
@@ -904,13 +1148,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               { ...shared, response_format: fmt as "text" | "srt" | "vtt" },
               callOpts,
             );
-            await emitOutput(outPath, raw.text, io);
+            await emitOutput(outPath, raw.text, ioRef);
           } else {
             const res = await client.transcribeFile(fileInput, shared, callOpts);
             if (wantJsonOutput) {
-              await emitJson(res, outPath, io);
+              await emitJson(res, outPath, ioRef);
             } else {
-              await emitOutput(outPath, res.text, io);
+              await emitOutput(outPath, res.text, ioRef);
             }
           }
         }
@@ -930,14 +1174,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         };
         if (outPath) {
           const bin = await client.generateImageBinary(params, callOpts);
-          await emitOutput(outPath, bin.bytes, io);
+          await emitOutput(outPath, bin.bytes, ioRef);
           if (asJson && outPath !== "-") {
-            io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+            ioRef.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
           } else if (outPath !== "-") {
             logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
           }
         } else {
-          await emitJson(await client.generateImage(params, callOpts), undefined, io);
+          await emitJson(await client.generateImage(params, callOpts), undefined, ioRef);
         }
         return 0;
       }
@@ -951,18 +1195,18 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           status: values.status as JobStatus | undefined,
           cursor: values.cursor as string | undefined,
         });
-        await emitJson(res, outPath, io);
+        await emitJson(res, outPath, ioRef);
         return 0;
       }
 
       case "job": {
-        await emitJson(await client.getJob(rest[0]!), outPath, io);
+        await emitJson(await client.getJob(rest[0]!), outPath, ioRef);
         return 0;
       }
 
       case "download": {
         const bin = await client.downloadJob(rest[0]!);
-        await emitOutput(outPath ?? "-", bin.bytes, io);
+        await emitOutput(outPath ?? "-", bin.bytes, ioRef);
         if (outPath && outPath !== "-") {
           logSaved(`Downloaded ${outPath} (${bin.bytes.byteLength} bytes)`);
         }
@@ -970,13 +1214,34 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
 
       case "delete": {
-        await emitJson(await client.deleteJob(rest[0]!), outPath, io);
+        await emitJson(await client.deleteJob(rest[0]!), outPath, ioRef);
         return 0;
       }
 
       default:
-        io.stderr(`Unknown command: ${command}. Run 'spork --help' for usage.\n`);
+        ioRef.stderr(`Unknown command: ${command}. Run 'spork --help' for usage.\n`);
         return 1;
+      }
+    };
+
+    try {
+      return await executeWithClient(auth!);
+    } catch (err) {
+      if (
+        err instanceof SporkApiError &&
+        err.status === 401 &&
+        auth?.source === "oauth" &&
+        auth.credentials?.refresh_token
+      ) {
+        const refreshed = await refreshStoredCredentials(auth.credentials, runtime);
+        auth = {
+          ...auth,
+          token: refreshed.access_token,
+          credentials: refreshed,
+        };
+        return await executeWithClient(auth);
+      }
+      throw err;
     }
   } catch (err) {
     if (err instanceof SporkApiError) {
