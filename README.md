@@ -1,6 +1,12 @@
 # `@spork-run/cli`
 
-Official command-line interface for the [Spork](https://spork.run) media and web API. Built on Node 20+'s standard `util.parseArgs` with only one runtime dependency: [`@spork-run/sdk`](https://www.npmjs.com/package/@spork-run/sdk).
+Fast command-line tool for the [Spork API](https://spork.run) built for shell scripts, GitHub Actions CI, and AI coding agents (Claude Code, Codex, Cursor, Gemini CLI). Capture **website screenshots**, pipe **HTML over stdin to PDF**, convert **URLs to LLM-ready Markdown or structured JSON**, strip **image backgrounds**, optimize images to **WebP/AVIF**, transcribe audio to **SRT/VTT captions (Whisper)**, and generate **FLUX.2 images** from your terminal with no local Puppeteer, FFmpeg, or ML models.
+
+Built on Node 20+'s standard `util.parseArgs` with zero third-party runtime dependencies beyond [`@spork-run/sdk`](https://www.npmjs.com/package/@spork-run/sdk):
+
+- **Stdin/stdout Unix piping**: Pass `-` for HTML, images, audio, or JSON schemas, and `-o -` to stream binary bytes to stdout.
+- **Agent & CI friendly**: Combine `-o file --json` to write output bytes to disk while printing structured JSON metadata (`job_id`, `credits_charged`) for `jq` or agent tool parsers.
+- **Predictable exit codes**: `0` success, `1` local/argument validation (checked before spending credits), `2` Spork API error.
 
 ## Install
 
@@ -56,6 +62,20 @@ spork download job_01... -o artifact.png
 spork delete job_01...
 ```
 
+## Command Reference
+
+| Command | What it does | Cost |
+| :--- | :--- | :--- |
+| `spork screenshot <url\|file\|->` | Full-page or viewport PNG/WebP/JPEG capture (`--preset`, `--block-banners`) | 1 credit ($0.005) |
+| `spork pdf <url\|file\|->` | Render HTML or URL to A4/Letter PDF (`--no-store`, `--format`) | 1 credit ($0.005) |
+| `spork markdown <url>` | Convert JS webpage or PDF/DOCX to clean Markdown (`--main-only`) | 1 credit ($0.005) |
+| `spork extract <url> --schema <json\|@file\|->` | Extract structured JSON matching your JSON Schema | 5 credits ($0.025) |
+| `spork bg-remove <url\|file\|->` | Remove image background onto transparency or solid fill (`--crop`) | 1 credit ($0.005) |
+| `spork image <url\|file\|->` | Resize, crop, convert to WebP/AVIF, AI 2x upscale, watermark | 1 credit ($0.005) |
+| `spork transcribe <url\|file\|->` | Whisper speech-to-text, timestamps, SRT/VTT captions (`--format srt\|vtt`) | 1 credit/min ($0.30/hr) |
+| `spork generate "<prompt>"` | FLUX.2 image generation (`--model`, `--aspect-ratio`, `--transparent`) | from 2 credits ($0.01) |
+| `spork balance`, `estimate`, `usage`, `jobs`, `job`, `download`, `delete` | Account balance, batch cost quotes, and job inspection/cleanup | 0 credits |
+
 ## Exit codes
 
 - `0`: success
@@ -69,6 +89,7 @@ spork delete job_01...
 
 ## Links
 
+- CLI Guide: https://spork.run/sdk/cli
 - Docs & Quickstart: https://spork.run/docs/quickstart
 - Pricing: https://spork.run/pricing
 - OpenAPI 3.1 Spec: https://api.spork.run/openapi.json

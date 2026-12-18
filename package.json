@@ -1,7 +1,7 @@
 {
   "name": "@spork-run/cli",
   "version": "0.1.0",
-  "description": "Command-line interface for the Spork media and web API.",
+  "description": "CLI for website screenshots, HTML to PDF via stdin, URL to Markdown/JSON, background removal, WebP/AVIF image transforms, Whisper SRT/VTT transcription, and FLUX.2.",
   "license": "MIT",
   "type": "module",
   "author": "Spork (Family Media LLC) <dev@spork.run>",
@@ -28,16 +28,30 @@
   "bugs": {
     "url": "https://github.com/spork-run/spork-cli/issues"
   },
-  "homepage": "https://spork.run/docs",
+  "homepage": "https://spork.run/sdk/cli",
   "keywords": [
     "spork",
+    "spork-run",
     "cli",
     "screenshot",
+    "html-to-pdf",
     "pdf",
+    "url-to-markdown",
     "markdown",
+    "json-extraction",
     "background-removal",
+    "image-optimization",
+    "webp",
+    "avif",
+    "whisper",
     "transcription",
-    "image-generation"
+    "srt",
+    "vtt",
+    "flux",
+    "image-generation",
+    "ci",
+    "automation",
+    "ai-agents"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
