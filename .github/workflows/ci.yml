@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22, 24, 26]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: spork-run/spork-js
+          path: _sdk
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Build @spork-run/sdk
+        working-directory: _sdk
+        run: npm install && npm run build && npm pack
+      - name: Install and test CLI
+        run: |
+          npm install --no-save _sdk/spork-run-sdk-*.tgz typescript @types/node
+          npm run typecheck
+          npm test

@@ -1,0 +1,48 @@
+{
+  "name": "@spork-run/cli",
+  "version": "0.1.0",
+  "description": "Command-line interface for the Spork media and web API.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "spork": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/spork-run/spork-cli.git"
+  },
+  "homepage": "https://spork.run/docs",
+  "keywords": [
+    "spork",
+    "cli",
+    "screenshot",
+    "pdf",
+    "markdown",
+    "background-removal",
+    "transcription",
+    "image-generation"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "dependencies": {
+    "@spork-run/sdk": "^0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
