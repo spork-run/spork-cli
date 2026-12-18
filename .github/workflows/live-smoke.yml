@@ -42,7 +42,7 @@ jobs:
       - name: Build @spork-run/sdk
         if: steps.check.outputs.skip == 'false'
         working-directory: _sdk
-        run: npm ci && npm run build && npm pack
+        run: npm install && npm run build && npm pack
       - name: Build CLI
         if: steps.check.outputs.skip == 'false'
         run: |
