@@ -28,9 +28,9 @@ try {
   assert.ok(bal.account_id, 'balance.account_id present');
   console.log('1. balance:', { tier: bal.tier, credits: bal.total_available_credits });
 
-  const usage = JSON.parse(run(['usage', '--days', '7', '--json']));
-  assert.ok(typeof usage.total_credits_used === 'number' || usage.days !== undefined);
-  console.log('2. usage:', { ok: true });
+  const jobs = JSON.parse(run(['jobs', '--limit', '5', '--json']));
+  assert.ok(Array.isArray(jobs.jobs), 'jobs.jobs array present');
+  console.log('2. jobs:', { count: jobs.jobs.length });
 
   const quote = JSON.parse(
     run(['estimate', 'image_generate', '--model', 'klein-4b', '--transparent', '--json']),
