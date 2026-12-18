@@ -4,6 +4,7 @@
   "description": "Command-line interface for the Spork media and web API.",
   "license": "MIT",
   "type": "module",
+  "author": "Spork (Family Media LLC) <dev@spork.run>",
   "bin": {
     "spork": "./dist/cli.js"
   },
@@ -17,9 +18,15 @@
   "engines": {
     "node": ">=20.0.0"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/spork-run/spork-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/spork-run/spork-cli/issues"
   },
   "homepage": "https://spork.run/docs",
   "keywords": [

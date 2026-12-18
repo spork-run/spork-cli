@@ -1,0 +1,55 @@
+name: Live API Smoke
+
+on:
+  schedule:
+    - cron: '30 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Live API smoke (@spork-run/cli)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check CI API key
+        id: check
+        env:
+          SPORK_API_KEY: ${{ secrets.SPORK_CI_API_KEY }}
+        run: |
+          if [ -z "$SPORK_API_KEY" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::SPORK_CI_API_KEY secret is not configured in the spork-run org."
+              exit 1
+            fi
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "SPORK_CI_API_KEY not set; skipping scheduled live smoke."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip == 'false'
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip == 'false'
+        with:
+          repository: spork-run/spork-js
+          path: _sdk
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.skip == 'false'
+        with:
+          node-version: 24
+      - name: Build @spork-run/sdk
+        if: steps.check.outputs.skip == 'false'
+        working-directory: _sdk
+        run: npm ci && npm run build && npm pack
+      - name: Build CLI
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          npm install --no-save ./_sdk/spork-run-sdk-*.tgz typescript @types/node
+          npm run build
+      - name: Run live CLI smoke against api.spork.run
+        if: steps.check.outputs.skip == 'false'
+        env:
+          SPORK_API_KEY: ${{ secrets.SPORK_CI_API_KEY }}
+        run: node examples/smoke.mjs
