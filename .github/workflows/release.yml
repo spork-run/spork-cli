@@ -8,7 +8,7 @@ on:
 
 jobs:
   publish:
-    name: Publish @spork-run/cli to npm (OIDC Provenance)
+    name: Publish @spork-run/cli to npm (OIDC Trusted Publishing)
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -19,10 +19,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: 'https://registry.npmjs.org'
       - run: npm install
       - run: npm run typecheck
       - run: npm test
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
