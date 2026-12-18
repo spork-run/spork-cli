@@ -355,7 +355,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   delete: {
     usage: "spork delete <job_id>",
-    summary: "Purge a job and its stored R2 artifact",
+    summary: "Purge a job and its stored artifact",
     options: {},
     flagsHelp: [],
   },
@@ -395,7 +395,7 @@ Global options:
   -o, --out <path>                  Write output to file (use '-' for stdout)
       --json                        Print JSON output (with -o on binary cmds, writes file + prints metadata JSON)
   -q, --quiet                       Suppress informational stderr messages
-      --no-store                    Skip R2 artifact retention (store: false)
+      --no-store                    Skip artifact storage retention (store: false)
       --timeout <ms>                Request timeout in milliseconds (default 60000)
       --api-key <key>               API key (overrides SPORK_API_KEY and 'spork login' session)
       --base-url <url>              API base URL (defaults to SPORK_BASE_URL)
@@ -421,7 +421,7 @@ function renderCommandHelp(name: string, spec: CommandSpec): string {
     "  -o, --out <path>            Write output to file (or '-' for stdout)",
     "      --json                  Print JSON output",
     "  -q, --quiet                 Suppress informational stderr messages",
-    "      --no-store              Skip R2 storage (store: false)",
+    "      --no-store              Skip artifact storage (store: false)",
     "      --timeout <ms>          Request timeout in ms (default 60000)",
     "      --api-key <key>         API key (overrides SPORK_API_KEY and 'spork login' session)",
     "      --idempotency-key <key> Explicit Idempotency-Key header",

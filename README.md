@@ -74,7 +74,7 @@ spork markdown https://example.com --main-only > page.md
 # Extract structured JSON (supports inline JSON, @file.json, or stdin '-')
 spork extract https://example.com --schema '{"type":"object","properties":{"title":{"type":"string"}}}'
 
-# Render HTML from a file, URL, or stdin ('-') to PDF with zero R2 retention
+# Render HTML from a file, URL, or stdin ('-') to PDF with zero storage retention
 cat invoice.html | spork pdf - --no-store -o invoice.pdf --format A4
 
 # Remove background from a local file, URL, or stdin
