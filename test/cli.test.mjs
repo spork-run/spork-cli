@@ -151,3 +151,102 @@ test("bg-remove and transcribe auto-detect local files and write binary/raw outp
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("per-command help, clean flag errors, stdin pdf, retina screenshot flags, download, and usage", async () => {
+  // Per-command help works without API key and lists command-specific flags
+  const h = captureIo();
+  assert.equal(await runCli(["screenshot", "--help"], h.io), 0);
+  assert.match(h.stdout(), /--device-scale-factor/);
+  assert.match(h.stdout(), /--block-banners/);
+
+  // Unknown flag returns clean exit 1 (no uncaught stack trace!) without needing API key
+  const badFlag = captureIo();
+  assert.equal(await runCli(["screenshot", "https://example.com", "--bogus-flag"], badFlag.io), 1);
+  assert.match(badFlag.stderr(), /spork screenshot --help/);
+
+  // Strict integer check rejects "1200px"
+  const badInt = captureIo({ SPORK_API_KEY: "spork_live_cli" });
+  assert.equal(await runCli(["screenshot", "https://example.com", "--width", "1200px"], badInt.io), 1);
+  assert.match(badInt.stderr(), /Invalid integer/);
+
+  const seen = [];
+  await withMockServer(
+    (req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        seen.push({ method: req.method, url: req.url, body: Buffer.concat(chunks).toString("utf8") });
+        if (req.url === "/v1/screenshot") {
+          res.setHeader("Content-Type", "image/png");
+          res.setHeader("X-Job-Id", "job_shot");
+          res.setHeader("X-Credits-Charged", "1");
+          res.end(Buffer.from("PNG_2X"));
+          return;
+        }
+        if (req.url === "/v1/pdf") {
+          res.setHeader("Content-Type", "application/pdf");
+          res.end(Buffer.from("%PDF-STDIN"));
+          return;
+        }
+        if (req.url === "/v1/jobs/job_shot/download") {
+          res.setHeader("Content-Type", "image/png");
+          res.end(Buffer.from("DL_BYTES"));
+          return;
+        }
+        if (req.url.startsWith("/v1/usage")) {
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ window_days: 7, total_credits_spent: 42 }));
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ text: "hello", job_id: "job_tr" }));
+      });
+    },
+    async (baseUrl) => {
+      const env = { SPORK_API_KEY: "spork_live_cli", SPORK_BASE_URL: baseUrl };
+      const dir = await mkdtemp(join(tmpdir(), "spork-cli-2-"));
+      try {
+        const shotPath = join(dir, "preview.png");
+        const c1 = captureIo(env);
+        assert.equal(
+          await runCli(
+            ["screenshot", "https://preview.example", "--dpr", "2", "--block-banners", "--header", "X-Bypass: tok", "-o", shotPath, "--json"],
+            c1.io,
+          ),
+          0,
+        );
+        assert.equal((await readFile(shotPath)).toString("utf8"), "PNG_2X");
+        const meta = JSON.parse(c1.stdout());
+        assert.equal(meta.job_id, "job_shot");
+        assert.equal(meta.output_path, shotPath);
+        const shotReq = JSON.parse(seen[0].body);
+        assert.equal(shotReq.device_scale_factor, 2);
+        assert.equal(shotReq.block_banners, true);
+        assert.equal(shotReq.headers["X-Bypass"], "tok");
+
+        // Stdin HTML -> PDF
+        const pdfPath = join(dir, "from-stdin.pdf");
+        const c2 = captureIo(env);
+        c2.io.stdin = async () => Buffer.from("<h1>From Stdin</h1>");
+        assert.equal(await runCli(["pdf", "-", "-o", pdfPath, "-q"], c2.io), 0);
+        assert.equal((await readFile(pdfPath)).toString("utf8"), "%PDF-STDIN");
+        assert.equal(c2.stderr(), "");
+
+        // download + usage + transcribe --format json
+        const c3 = captureIo(env);
+        assert.equal(await runCli(["download", "job_shot", "-o", "-"], c3.io), 0);
+        assert.equal(c3.stdout(), "DL_BYTES");
+
+        const c4 = captureIo(env);
+        assert.equal(await runCli(["usage", "--days", "7"], c4.io), 0);
+        assert.equal(JSON.parse(c4.stdout()).total_credits_spent, 42);
+
+        const c5 = captureIo(env);
+        assert.equal(await runCli(["transcribe", "https://example.com/a.mp3", "--format", "json"], c5.io), 0);
+        assert.equal(JSON.parse(c5.stdout()).job_id, "job_tr");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});

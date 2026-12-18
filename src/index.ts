@@ -1,6 +1,6 @@
-import { readFile, writeFile } from "node:fs/promises";
-import { basename, extname } from "node:path";
-import { parseArgs } from "node:util";
+import { access, constants as fsConstants, readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, extname } from "node:path";
+import { parseArgs, type ParseArgsConfig } from "node:util";
 import {
   SporkApiError,
   SporkClient,
@@ -18,7 +18,16 @@ export const CLI_VERSION = "0.1.0";
 export interface CliIo {
   stdout: (chunk: string | Uint8Array) => void;
   stderr: (chunk: string) => void;
+  stdin?: () => Promise<Uint8Array>;
   env?: NodeJS.ProcessEnv;
+}
+
+async function readProcessStdin(): Promise<Uint8Array> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
 }
 
 const DEFAULT_IO: CliIo = {
@@ -28,38 +37,346 @@ const DEFAULT_IO: CliIo = {
   stderr: (chunk) => {
     process.stderr.write(chunk);
   },
+  stdin: readProcessStdin,
 };
 
-const HELP_TEXT = `spork ${CLI_VERSION} - CLI for the Spork media and web API
+type OptionSpec = NonNullable<ParseArgsConfig["options"]>;
+
+const GLOBAL_OPTIONS: OptionSpec = {
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
+  out: { type: "string", short: "o" },
+  json: { type: "boolean" },
+  quiet: { type: "boolean", short: "q" },
+  "no-store": { type: "boolean" },
+  "api-key": { type: "string" },
+  "base-url": { type: "string" },
+  "idempotency-key": { type: "string" },
+  timeout: { type: "string" },
+};
+
+interface CommandSpec {
+  usage: string;
+  summary: string;
+  options: OptionSpec;
+  flagsHelp: string[];
+}
+
+const COMMANDS: Record<string, CommandSpec> = {
+  balance: {
+    usage: "spork balance [-o file]",
+    summary: "Check credit balance, tier, and workspace limits",
+    options: {},
+    flagsHelp: [],
+  },
+  usage: {
+    usage: "spork usage [--days N] [-o file]",
+    summary: "Show recent credit spend and job totals",
+    options: { days: { type: "string" } },
+    flagsHelp: ["--days <1-30>               Lookback window in days (default 30)"],
+  },
+  estimate: {
+    usage: "spork estimate <tool> [--quantity N] [--model M] [--duration-seconds S]",
+    summary: "Estimate credit cost before running a job",
+    options: {
+      quantity: { type: "string" },
+      model: { type: "string" },
+      "duration-seconds": { type: "string" },
+      "full-page": { type: "boolean" },
+      transparent: { type: "boolean" },
+    },
+    flagsHelp: [
+      "--quantity <N>              Number of calls",
+      "--model <klein-4b|klein-9b|dev>",
+      "--duration-seconds <S>      Audio duration for transcribe",
+      "--full-page                 Estimate full-page screenshot",
+      "--transparent               Estimate transparent FLUX.2 output",
+    ],
+  },
+  screenshot: {
+    usage: "spork screenshot <url-or-html-or--> [-o shot.png] [options]",
+    summary: "Capture a website or HTML screenshot",
+    options: {
+      width: { type: "string" },
+      height: { type: "string" },
+      format: { type: "string" },
+      quality: { type: "string" },
+      preset: { type: "string" },
+      "full-page": { type: "boolean" },
+      "device-scale-factor": { type: "string" },
+      dpr: { type: "string" },
+      "block-banners": { type: "boolean" },
+      "block-ads": { type: "boolean" },
+      "omit-background": { type: "boolean" },
+      selector: { type: "string" },
+      "wait-for-selector": { type: "string" },
+      "wait-until": { type: "string" },
+      "delay-ms": { type: "string" },
+      header: { type: "string", multiple: true },
+    },
+    flagsHelp: [
+      "--preset <desktop|tablet|mobile>",
+      "--width <px> / --height <px>",
+      "--format <png|jpeg|webp>    Output image format",
+      "--quality <1-100>           JPEG/WebP quality",
+      "--full-page                 Capture full scrollable page",
+      "--device-scale-factor, --dpr <1|2>  Retina scale factor",
+      "--block-banners             Hide cookie banners",
+      "--block-ads                 Block ads and trackers",
+      "--omit-background           Transparent PNG/WebP background",
+      "--selector <css>            Capture only matching element",
+      "--wait-for-selector <css>   Wait for element before capture",
+      "--wait-until <load|domcontentloaded|networkidle0|networkidle2>",
+      "--delay-ms <ms>             Extra wait after load",
+      "--header <Name: Value>      Custom request header (repeatable)",
+    ],
+  },
+  markdown: {
+    usage: "spork markdown <url> [-o page.md] [--main-only]",
+    summary: "Convert a webpage or document URL to clean Markdown",
+    options: {
+      "main-only": { type: "boolean" },
+      "wait-for-selector": { type: "string" },
+      "delay-ms": { type: "string" },
+      "block-ads": { type: "boolean" },
+      header: { type: "string", multiple: true },
+    },
+    flagsHelp: [
+      "--main-only                 Strip nav/header/footer chrome",
+      "--wait-for-selector <css>   Wait for element before extraction",
+      "--delay-ms <ms>             Extra wait after load",
+      "--block-ads                 Block ads and trackers",
+      "--header <Name: Value>      Custom request header (repeatable)",
+    ],
+  },
+  extract: {
+    usage: "spork extract <url> --schema '<json|@file|->' [--instructions '...']",
+    summary: "Extract structured JSON from a live URL using a JSON Schema",
+    options: {
+      schema: { type: "string" },
+      instructions: { type: "string" },
+      "wait-for-selector": { type: "string" },
+      "delay-ms": { type: "string" },
+    },
+    flagsHelp: [
+      "--schema <json|@file|->     JSON Schema string, @file path, or - for stdin",
+      "--instructions <text>       Optional extraction guidance",
+      "--wait-for-selector <css>   Wait for element before extraction",
+      "--delay-ms <ms>             Extra wait after load",
+    ],
+  },
+  pdf: {
+    usage: "spork pdf <url-or-html-file-or--> [-o out.pdf] [options]",
+    summary: "Render a URL or HTML file/stdin to PDF",
+    options: {
+      format: { type: "string" },
+      landscape: { type: "boolean" },
+      "print-background": { type: "boolean" },
+      "block-banners": { type: "boolean" },
+      "wait-until": { type: "string" },
+      header: { type: "string", multiple: true },
+    },
+    flagsHelp: [
+      "--format <A4|Letter|...>    Paper size format",
+      "--landscape                 Landscape orientation",
+      "--print-background          Print CSS background colors/images",
+      "--block-banners             Hide cookie banners",
+      "--wait-until <event>        Navigation wait event",
+      "--header <Name: Value>      Custom request header (repeatable)",
+    ],
+  },
+  "bg-remove": {
+    usage: "spork bg-remove <url-or-file-or--> [-o cutout.png] [options]",
+    summary: "Remove background from an image URL, local file, or stdin",
+    options: {
+      format: { type: "string" },
+      crop: { type: "boolean" },
+      "bg-color": { type: "string" },
+      width: { type: "string" },
+      height: { type: "string" },
+      quality: { type: "string" },
+      "content-type": { type: "string" },
+      filename: { type: "string" },
+    },
+    flagsHelp: [
+      "--format <png|webp|jpeg>    Output image format",
+      "--crop                      Tightly crop around subject",
+      "--bg-color <#hex>           Solid replacement background color",
+      "--width <px> / --height <px>",
+      "--quality <1-100>           Output quality",
+      "--content-type <mime>       MIME type hint when reading stdin",
+      "--filename <name>           Filename hint when reading stdin",
+    ],
+  },
+  image: {
+    usage: "spork image <url-or-file-or--> [-o out.webp] [options]",
+    summary: "Resize, crop, convert, rotate, or AI-upscale an image",
+    options: {
+      width: { type: "string" },
+      height: { type: "string" },
+      format: { type: "string" },
+      quality: { type: "string" },
+      fit: { type: "string" },
+      upscale: { type: "boolean" },
+      rotate: { type: "string" },
+      "content-type": { type: "string" },
+      filename: { type: "string" },
+    },
+    flagsHelp: [
+      "--width <px> / --height <px>",
+      "--format <avif|webp|png|jpeg>",
+      "--quality <1-100>",
+      "--fit <cover|contain|scale-down|crop|pad>",
+      "--upscale                   AI upscale (ESRGAN)",
+      "--rotate <90|180|270>       Rotate clockwise",
+      "--content-type <mime>       MIME type hint when reading stdin",
+      "--filename <name>           Filename hint when reading stdin",
+    ],
+  },
+  transcribe: {
+    usage: "spork transcribe <url-or-file-or--> [-o out.srt] [options]",
+    summary: "Transcribe audio/video URL, local file, or stdin with Whisper",
+    options: {
+      format: { type: "string" },
+      language: { type: "string" },
+      task: { type: "string" },
+      timestamps: { type: "string" },
+      "vad-filter": { type: "boolean" },
+      prompt: { type: "string" },
+      "content-type": { type: "string" },
+      filename: { type: "string" },
+    },
+    flagsHelp: [
+      "--format <text|srt|vtt|json>",
+      "--language <code>           ISO 639-1 language hint (e.g. en)",
+      "--task <transcribe|translate>",
+      "--timestamps <segment|word>",
+      "--vad-filter                Filter non-speech silence",
+      "--prompt <text>             Vocabulary/spelling prompt hint",
+      "--content-type <mime>       MIME type hint when reading stdin",
+      "--filename <name>           Filename hint when reading stdin",
+    ],
+  },
+  generate: {
+    usage: "spork generate <prompt> [-o art.png] [options]",
+    summary: "Generate an image with FLUX.2",
+    options: {
+      model: { type: "string" },
+      "aspect-ratio": { type: "string" },
+      width: { type: "string" },
+      height: { type: "string" },
+      transparent: { type: "boolean" },
+    },
+    flagsHelp: [
+      "--model <klein-4b|klein-9b|dev>",
+      "--aspect-ratio <1:1|16:9|4:5|...>",
+      "--width <px> / --height <px>",
+      "--transparent               Transparent PNG background",
+    ],
+  },
+  jobs: {
+    usage: "spork jobs [--limit N] [--tool T] [--status S] [--cursor C]",
+    summary: "List recent jobs",
+    options: {
+      limit: { type: "string" },
+      tool: { type: "string" },
+      status: { type: "string" },
+      cursor: { type: "string" },
+    },
+    flagsHelp: [
+      "--limit <1-50>              Max jobs to return",
+      "--tool <tool>               Filter by tool (accepts CLI names like bg-remove, pdf)",
+      "--status <succeeded|failed|...>",
+      "--cursor <token>            Pagination cursor",
+    ],
+  },
+  job: {
+    usage: "spork job <job_id>",
+    summary: "Inspect a single job and its signed download URL",
+    options: {},
+    flagsHelp: [],
+  },
+  download: {
+    usage: "spork download <job_id> -o <file|->",
+    summary: "Download stored output bytes for a job",
+    options: {},
+    flagsHelp: [],
+  },
+  delete: {
+    usage: "spork delete <job_id>",
+    summary: "Purge a job and its stored R2 artifact",
+    options: {},
+    flagsHelp: [],
+  },
+};
+
+const TOOL_ALIASES: Record<string, Tool> = {
+  "bg-remove": "bg_remove",
+  bg_remove: "bg_remove",
+  image: "image_transform",
+  image_transform: "image_transform",
+  pdf: "html_to_pdf",
+  html_to_pdf: "html_to_pdf",
+  screenshot: "screenshot",
+  markdown: "url_to_markdown",
+  url_to_markdown: "url_to_markdown",
+  extract: "url_to_json",
+  url_to_json: "url_to_json",
+  transcribe: "transcribe",
+  generate: "image_generate",
+  image_generate: "image_generate",
+};
+
+function renderGlobalHelp(): string {
+  const rows = Object.entries(COMMANDS)
+    .map(([name, spec]) => `  ${name.padEnd(14)} ${spec.summary}`)
+    .join("\n");
+  return `spork ${CLI_VERSION} - CLI for the Spork media and web API
 
 Usage:
   spork <command> [args] [options]
+  spork <command> --help
 
 Commands:
-  balance                           Check credit balance and limits
-  estimate <tool>                   Estimate credit cost before running
-  screenshot <url>                  Capture a website screenshot
-  markdown <url>                    Convert a webpage or document URL to Markdown
-  extract <url>                     Extract structured JSON using --schema
-  pdf <url-or-html-file>            Render a URL or local HTML file to PDF
-  bg-remove <url-or-file>           Remove background from an image URL or local file
-  image <url-or-file>               Resize, crop, convert, or upscale an image
-  transcribe <url-or-file>          Transcribe audio/video URL or local file
-  generate <prompt>                 Generate an image with FLUX.2
-  jobs                              List recent jobs
-  job <job_id>                      Inspect a single job
-  delete <job_id>                   Purge a job and its stored artifact
+${rows}
 
 Global options:
-  -o, --out <path>                  Write binary/text output to file (use '-' for stdout)
-      --json                        Print JSON output
+  -o, --out <path>                  Write output to file (use '-' for stdout)
+      --json                        Print JSON output (with -o on binary cmds, writes file + prints metadata JSON)
+  -q, --quiet                       Suppress informational stderr messages
       --no-store                    Skip R2 artifact retention (store: false)
+      --timeout <ms>                Request timeout in milliseconds (default 60000)
       --api-key <key>               API key (defaults to SPORK_API_KEY)
       --base-url <url>              API base URL (defaults to SPORK_BASE_URL)
       --idempotency-key <key>       Explicit Idempotency-Key header
   -h, --help                        Show help
   -v, --version                     Show version
 `;
+}
+
+function renderCommandHelp(name: string, spec: CommandSpec): string {
+  const lines = [
+    `${spec.summary}`,
+    "",
+    `Usage:`,
+    `  ${spec.usage}`,
+  ];
+  if (spec.flagsHelp.length > 0) {
+    lines.push("", "Options:", ...spec.flagsHelp.map((f) => `  ${f}`));
+  }
+  lines.push(
+    "",
+    "Global options:",
+    "  -o, --out <path>            Write output to file (or '-' for stdout)",
+    "      --json                  Print JSON output",
+    "  -q, --quiet                 Suppress informational stderr messages",
+    "      --no-store              Skip R2 storage (store: false)",
+    "      --timeout <ms>          Request timeout in ms (default 60000)",
+    "      --api-key <key>         API key (defaults to SPORK_API_KEY)",
+    "      --idempotency-key <key> Explicit Idempotency-Key header",
+  );
+  return `${lines.join("\n")}\n`;
+}
 
 function isHttpUrl(value: string): boolean {
   return /^https?:\/\//i.test(value.trim());
@@ -88,8 +405,16 @@ function guessMimeType(filePath: string): string {
       return "audio/ogg";
     case ".flac":
       return "audio/flac";
+    case ".aac":
+      return "audio/aac";
+    case ".opus":
+      return "audio/opus";
     case ".mp4":
       return "video/mp4";
+    case ".mov":
+      return "video/quicktime";
+    case ".mkv":
+      return "video/x-matroska";
     case ".webm":
       return "audio/webm";
     default:
@@ -97,22 +422,46 @@ function guessMimeType(filePath: string): string {
   }
 }
 
-function parseIntOpt(value: string | undefined, name: string): number | undefined {
+function parseIntOpt(value: unknown, name: string): number | undefined {
   if (value === undefined) return undefined;
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n)) {
-    throw new Error(`Invalid integer for --${name}: ${value}`);
+  const s = String(value).trim();
+  if (!/^-?\d+$/.test(s)) {
+    throw new Error(`Invalid integer for --${name}: ${s}`);
   }
-  return n;
+  return Number.parseInt(s, 10);
 }
 
-function parseFloatOpt(value: string | undefined, name: string): number | undefined {
+function parseFloatOpt(value: unknown, name: string): number | undefined {
   if (value === undefined) return undefined;
-  const n = Number.parseFloat(value);
-  if (!Number.isFinite(n)) {
-    throw new Error(`Invalid number for --${name}: ${value}`);
+  const s = String(value).trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(s)) {
+    throw new Error(`Invalid number for --${name}: ${s}`);
   }
-  return n;
+  return Number.parseFloat(s);
+}
+
+function parseHeadersOpt(values: unknown): Record<string, string> | undefined {
+  if (!Array.isArray(values) || values.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const raw of values) {
+    const str = String(raw);
+    const idx = str.indexOf(":");
+    if (idx <= 0) {
+      throw new Error(`Invalid --header value (expected 'Name: Value'): ${str}`);
+    }
+    out[str.slice(0, idx).trim()] = str.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+async function ensureOutDirWritable(outPath: string | undefined): Promise<void> {
+  if (!outPath || outPath === "-") return;
+  const dir = dirname(outPath);
+  try {
+    await access(dir, fsConstants.W_OK);
+  } catch {
+    throw new Error(`Output directory does not exist or is not writable: ${dir}`);
+  }
 }
 
 async function emitOutput(
@@ -130,61 +479,95 @@ async function emitOutput(
   await writeFile(outPath, data);
 }
 
-function printJson(value: unknown, io: CliIo): void {
-  io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+async function emitJson(value: unknown, outPath: string | undefined, io: CliIo): Promise<void> {
+  const text = `${JSON.stringify(value, null, 2)}\n`;
+  await emitOutput(outPath, text, io);
+}
+
+async function readBinaryTarget(
+  target: string,
+  filenameHint: string | undefined,
+  contentTypeHint: string | undefined,
+  io: CliIo,
+): Promise<{ data: Uint8Array; filename: string; contentType: string }> {
+  if (target === "-") {
+    const reader = io.stdin ?? readProcessStdin;
+    const data = await reader();
+    const filename = filenameHint ?? "stdin.bin";
+    return {
+      data,
+      filename,
+      contentType: contentTypeHint ?? guessMimeType(filename),
+    };
+  }
+  const data = await readFile(target);
+  const filename = filenameHint ?? basename(target);
+  return {
+    data,
+    filename,
+    contentType: contentTypeHint ?? guessMimeType(target),
+  };
+}
+
+async function readTextTarget(target: string, io: CliIo): Promise<string> {
+  if (target === "-") {
+    const reader = io.stdin ?? readProcessStdin;
+    return Buffer.from(await reader()).toString("utf8");
+  }
+  return readFile(target, "utf8");
+}
+
+function assertMaxPositionals(rest: string[], max: number, usage: string): void {
+  if (rest.length > max) {
+    throw new Error(`Unexpected extra argument: ${rest[max]}. Usage: ${usage}`);
+  }
 }
 
 export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
   const env = io.env ?? process.env;
-  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help" || argv[0] === "help") {
-    io.stdout(HELP_TEXT);
+  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
+    io.stdout(renderGlobalHelp());
     return 0;
   }
   if (argv[0] === "-v" || argv[0] === "--version") {
     io.stdout(`${CLI_VERSION}\n`);
     return 0;
   }
+  if (argv[0] === "help") {
+    const topic = argv[1];
+    if (topic && COMMANDS[topic]) {
+      io.stdout(renderCommandHelp(topic, COMMANDS[topic]));
+      return 0;
+    }
+    if (topic) {
+      io.stderr(`Unknown command: ${topic}. Run 'spork --help' for usage.\n`);
+      return 1;
+    }
+    io.stdout(renderGlobalHelp());
+    return 0;
+  }
 
-  const parsed = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      help: { type: "boolean", short: "h" },
-      version: { type: "boolean", short: "v" },
-      out: { type: "string", short: "o" },
-      json: { type: "boolean" },
-      "no-store": { type: "boolean" },
-      "api-key": { type: "string" },
-      "base-url": { type: "string" },
-      "idempotency-key": { type: "string" },
-      width: { type: "string" },
-      height: { type: "string" },
-      format: { type: "string" },
-      quality: { type: "string" },
-      preset: { type: "string" },
-      "full-page": { type: "boolean" },
-      "main-only": { type: "boolean" },
-      landscape: { type: "boolean" },
-      crop: { type: "boolean" },
-      "bg-color": { type: "string" },
-      schema: { type: "string" },
-      instructions: { type: "string" },
-      language: { type: "string" },
-      task: { type: "string" },
-      model: { type: "string" },
-      "aspect-ratio": { type: "string" },
-      transparent: { type: "boolean" },
-      quantity: { type: "string" },
-      "duration-seconds": { type: "string" },
-      limit: { type: "string" },
-      tool: { type: "string" },
-      status: { type: "string" },
-      cursor: { type: "string" },
-    },
-  });
+  const command = argv[0];
+  const spec = COMMANDS[command];
+  if (!spec) {
+    io.stderr(`Unknown command: ${command}. Run 'spork --help' for usage.\n`);
+    return 1;
+  }
+
+  let parsed: ReturnType<typeof parseArgs>;
+  try {
+    parsed = parseArgs({
+      args: argv.slice(1),
+      allowPositionals: true,
+      options: { ...GLOBAL_OPTIONS, ...spec.options },
+    });
+  } catch (err) {
+    io.stderr(`${err instanceof Error ? err.message : String(err)}\nRun 'spork ${command} --help' for options.\n`);
+    return 1;
+  }
 
   if (parsed.values.help) {
-    io.stdout(HELP_TEXT);
+    io.stdout(renderCommandHelp(command, spec));
     return 0;
   }
   if (parsed.values.version) {
@@ -192,98 +575,143 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
     return 0;
   }
 
-  const [command, ...rest] = parsed.positionals;
-  if (!command) {
-    io.stderr("Missing command. Run 'spork --help' for usage.\n");
-    return 1;
-  }
-
-  const apiKey = parsed.values["api-key"] ?? env.SPORK_API_KEY;
-  const baseUrl = parsed.values["base-url"] ?? env.SPORK_BASE_URL;
-  const outPath = parsed.values.out;
-  const store = parsed.values["no-store"] ? false : undefined;
-  const callOpts = parsed.values["idempotency-key"]
-    ? { idempotencyKey: parsed.values["idempotency-key"] }
+  const rest = parsed.positionals;
+  const values = parsed.values as Record<string, unknown>;
+  const outPath = values.out as string | undefined;
+  const asJson = Boolean(values.json);
+  const quiet = Boolean(values.quiet);
+  const store = values["no-store"] ? false : undefined;
+  const callOpts = values["idempotency-key"]
+    ? { idempotencyKey: String(values["idempotency-key"]) }
     : undefined;
 
-  let client: SporkClient;
-  try {
-    client = new SporkClient({
-      apiKey,
-      ...(baseUrl ? { baseUrl } : {}),
-      autoIdempotencyKey: true,
-    });
-  } catch (err) {
-    io.stderr(`${err instanceof Error ? err.message : String(err)}\n`);
-    return 1;
-  }
+  const logSaved = (msg: string) => {
+    if (!quiet) io.stderr(`${msg}\n`);
+  };
 
   try {
+    // Validate required positionals + output directory BEFORE requiring API key or spending credits
+    if (command === "estimate" && !rest[0]) {
+      io.stderr(`Usage: ${spec.usage}\n`);
+      return 1;
+    }
+    if (["screenshot", "markdown", "pdf", "bg-remove", "image", "transcribe", "job", "download", "delete"].includes(command)) {
+      if (!rest[0]) {
+        io.stderr(`Usage: ${spec.usage}\n`);
+        return 1;
+      }
+      assertMaxPositionals(rest, 1, spec.usage);
+    }
+    if (command === "extract") {
+      if (!rest[0] || !values.schema) {
+        io.stderr(`Usage: ${spec.usage}\n`);
+        return 1;
+      }
+      assertMaxPositionals(rest, 1, spec.usage);
+    }
+    if (command === "generate" && rest.join(" ").trim() === "") {
+      io.stderr(`Usage: ${spec.usage}\n`);
+      return 1;
+    }
+    if (["balance", "usage", "jobs"].includes(command)) {
+      assertMaxPositionals(rest, 0, spec.usage);
+    }
+
+    await ensureOutDirWritable(outPath);
+
+    const apiKey = (values["api-key"] as string | undefined) ?? env.SPORK_API_KEY;
+    const baseUrl = (values["base-url"] as string | undefined) ?? env.SPORK_BASE_URL;
+    const timeoutMs = parseIntOpt(values.timeout, "timeout");
+
+    const client = new SporkClient({
+      apiKey,
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      autoIdempotencyKey: true,
+    });
+
     switch (command) {
       case "balance": {
-        const res = await client.getBalance();
-        printJson(res, io);
+        await emitJson(await client.getBalance(), outPath, io);
+        return 0;
+      }
+
+      case "usage": {
+        const days = parseIntOpt(values.days, "days") ?? 30;
+        await emitJson(await client.getUsage(days), outPath, io);
         return 0;
       }
 
       case "estimate": {
-        const tool = rest[0] as Tool | undefined;
-        if (!tool) {
-          io.stderr("Usage: spork estimate <tool> [--quantity N] [--model M] [--duration-seconds S]\n");
-          return 1;
-        }
+        const toolRaw = rest[0]!;
+        const tool = TOOL_ALIASES[toolRaw] ?? (toolRaw as Tool);
         const res = await client.estimateCost({
           tool,
-          quantity: parseIntOpt(parsed.values.quantity, "quantity"),
-          model: parsed.values.model as GenerateImageRequest["model"],
-          duration_seconds: parseFloatOpt(parsed.values["duration-seconds"], "duration-seconds"),
-          full_page: parsed.values["full-page"],
-          transparent_background: parsed.values.transparent,
+          quantity: parseIntOpt(values.quantity, "quantity"),
+          model: values.model as GenerateImageRequest["model"],
+          duration_seconds: parseFloatOpt(values["duration-seconds"], "duration-seconds"),
+          full_page: values["full-page"] as boolean | undefined,
+          transparent_background: values.transparent as boolean | undefined,
         });
-        printJson(res, io);
+        await emitJson(res, outPath, io);
         return 0;
       }
 
       case "screenshot": {
-        const url = rest[0];
-        if (!url) {
-          io.stderr("Usage: spork screenshot <url> [-o shot.png]\n");
-          return 1;
-        }
+        const target = rest[0]!;
+        const input = isHttpUrl(target)
+          ? { url: target }
+          : { html: await readTextTarget(target, io) };
+        const dpr = parseIntOpt(values["device-scale-factor"] ?? values.dpr, "device-scale-factor");
         const params: ScreenshotWebsiteRequest = {
-          url,
-          width: parseIntOpt(parsed.values.width, "width"),
-          height: parseIntOpt(parsed.values.height, "height"),
-          type: parsed.values.format as ScreenshotWebsiteRequest["type"],
-          viewport_preset: parsed.values.preset as ScreenshotWebsiteRequest["viewport_preset"],
-          full_page: parsed.values["full-page"],
-          quality: parseIntOpt(parsed.values.quality, "quality"),
+          ...input,
+          width: parseIntOpt(values.width, "width"),
+          height: parseIntOpt(values.height, "height"),
+          type: values.format as ScreenshotWebsiteRequest["type"],
+          viewport_preset: values.preset as ScreenshotWebsiteRequest["viewport_preset"],
+          full_page: values["full-page"] as boolean | undefined,
+          device_scale_factor: dpr,
+          block_banners: values["block-banners"] as boolean | undefined,
+          block_ads: values["block-ads"] as boolean | undefined,
+          omit_background: values["omit-background"] as boolean | undefined,
+          selector: values.selector as string | undefined,
+          wait_for_selector: values["wait-for-selector"] as string | undefined,
+          wait_until: values["wait-until"] as ScreenshotWebsiteRequest["wait_until"],
+          delay_ms: parseIntOpt(values["delay-ms"], "delay-ms"),
+          headers: parseHeadersOpt(values.header),
+          quality: parseIntOpt(values.quality, "quality"),
           store,
         };
-        if (outPath && !parsed.values.json) {
+        if (outPath) {
           const bin = await client.screenshotBinary(params, callOpts);
           await emitOutput(outPath, bin.bytes, io);
-          if (outPath !== "-") {
-            io.stderr(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})\n`);
+          if (asJson && outPath !== "-") {
+            io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+          } else if (outPath !== "-") {
+            logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
           }
         } else {
-          printJson(await client.screenshot(params, callOpts), io);
+          await emitJson(await client.screenshot(params, callOpts), undefined, io);
         }
         return 0;
       }
 
       case "markdown": {
-        const url = rest[0];
-        if (!url) {
-          io.stderr("Usage: spork markdown <url> [-o page.md]\n");
-          return 1;
-        }
+        const url = rest[0]!;
         const res = await client.urlToMarkdown(
-          { url, only_main_content: parsed.values["main-only"], store },
+          {
+            url,
+            only_main_content: values["main-only"] as boolean | undefined,
+            wait_for_selector: values["wait-for-selector"] as string | undefined,
+            delay_ms: parseIntOpt(values["delay-ms"], "delay-ms"),
+            block_ads: values["block-ads"] as boolean | undefined,
+            headers: parseHeadersOpt(values.header),
+            store,
+          },
           callOpts,
         );
-        if (parsed.values.json) {
-          printJson(res, io);
+        if (asJson) {
+          await emitJson(res, outPath, io);
         } else {
           await emitOutput(outPath, res.markdown, io);
         }
@@ -291,166 +719,196 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
 
       case "extract": {
-        const url = rest[0];
-        const rawSchema = parsed.values.schema;
-        if (!url || !rawSchema) {
-          io.stderr("Usage: spork extract <url> --schema '<json-or-@file>'\n");
-          return 1;
-        }
-        const schemaText = rawSchema.startsWith("@")
-          ? await readFile(rawSchema.slice(1), "utf8")
-          : rawSchema;
+        const url = rest[0]!;
+        const rawSchema = String(values.schema);
+        const schemaText = rawSchema === "-"
+          ? await readTextTarget("-", io)
+          : rawSchema.startsWith("@")
+            ? await readFile(rawSchema.slice(1), "utf8")
+            : rawSchema;
         const schema = JSON.parse(schemaText) as Record<string, unknown>;
         const res = await client.urlToJson(
-          { url, schema, instructions: parsed.values.instructions, store },
+          {
+            url,
+            schema,
+            instructions: values.instructions as string | undefined,
+            wait_for_selector: values["wait-for-selector"] as string | undefined,
+            delay_ms: parseIntOpt(values["delay-ms"], "delay-ms"),
+            store,
+          },
           callOpts,
         );
-        printJson(parsed.values.json ? res : res.data, io);
+        await emitJson(asJson ? res : res.data, outPath, io);
         return 0;
       }
 
       case "pdf": {
-        const target = rest[0];
-        if (!target) {
-          io.stderr("Usage: spork pdf <url-or-html-file> [-o out.pdf]\n");
-          return 1;
-        }
+        const target = rest[0]!;
         const input = isHttpUrl(target)
           ? { url: target }
-          : { html: await readFile(target, "utf8") };
+          : { html: await readTextTarget(target, io) };
         const params = {
           ...input,
-          format: parsed.values.format,
-          landscape: parsed.values.landscape,
+          format: values.format as string | undefined,
+          landscape: values.landscape as boolean | undefined,
+          print_background: values["print-background"] as boolean | undefined,
+          block_banners: values["block-banners"] as boolean | undefined,
+          wait_until: values["wait-until"] as "load" | "domcontentloaded" | "networkidle0" | "networkidle2" | undefined,
+          headers: parseHeadersOpt(values.header),
           store,
         };
-        if (outPath && !parsed.values.json) {
+        if (outPath) {
           const bin = await client.htmlToPdfBinary(params, callOpts);
           await emitOutput(outPath, bin.bytes, io);
-          if (outPath !== "-") {
-            io.stderr(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})\n`);
+          if (asJson && outPath !== "-") {
+            io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+          } else if (outPath !== "-") {
+            logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
           }
         } else {
-          printJson(await client.htmlToPdf(params, callOpts), io);
+          await emitJson(await client.htmlToPdf(params, callOpts), undefined, io);
         }
         return 0;
       }
 
       case "bg-remove": {
-        const target = rest[0];
-        if (!target) {
-          io.stderr("Usage: spork bg-remove <url-or-file> [-o cutout.png]\n");
-          return 1;
-        }
+        const target = rest[0]!;
         const shared: Omit<RemoveBackgroundRequest, "image_url" | "image_file_b64"> = {
-          format: parsed.values.format as RemoveBackgroundRequest["format"],
-          crop: parsed.values.crop,
-          bg_color: parsed.values["bg-color"],
-          width: parseIntOpt(parsed.values.width, "width"),
-          height: parseIntOpt(parsed.values.height, "height"),
+          format: values.format as RemoveBackgroundRequest["format"],
+          crop: values.crop as boolean | undefined,
+          bg_color: values["bg-color"] as string | undefined,
+          width: parseIntOpt(values.width, "width"),
+          height: parseIntOpt(values.height, "height"),
+          quality: parseIntOpt(values.quality, "quality"),
           store,
         };
         if (isHttpUrl(target)) {
-          if (outPath && !parsed.values.json) {
+          if (outPath) {
             const bin = await client.removeBackgroundBinary({ image_url: target, ...shared }, callOpts);
             await emitOutput(outPath, bin.bytes, io);
-            if (outPath !== "-") {
-              io.stderr(`Saved ${outPath} (${bin.bytes.byteLength} bytes)\n`);
+            if (asJson && outPath !== "-") {
+              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+            } else if (outPath !== "-") {
+              logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            printJson(await client.removeBackground({ image_url: target, ...shared }, callOpts), io);
+            await emitJson(await client.removeBackground({ image_url: target, ...shared }, callOpts), undefined, io);
           }
         } else {
-          const data = await readFile(target);
-          const fileInput = { data, filename: basename(target), contentType: guessMimeType(target) };
-          if (outPath && !parsed.values.json) {
+          const fileInput = await readBinaryTarget(
+            target,
+            values.filename as string | undefined,
+            values["content-type"] as string | undefined,
+            io,
+          );
+          if (outPath) {
             const bin = await client.removeBackgroundFileBinary(fileInput, shared, callOpts);
             await emitOutput(outPath, bin.bytes, io);
-            if (outPath !== "-") {
-              io.stderr(`Saved ${outPath} (${bin.bytes.byteLength} bytes)\n`);
+            if (asJson && outPath !== "-") {
+              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+            } else if (outPath !== "-") {
+              logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            printJson(await client.removeBackgroundFile(fileInput, shared, callOpts), io);
+            await emitJson(await client.removeBackgroundFile(fileInput, shared, callOpts), undefined, io);
           }
         }
         return 0;
       }
 
       case "image": {
-        const target = rest[0];
-        if (!target) {
-          io.stderr("Usage: spork image <url-or-file> [-o out.webp]\n");
-          return 1;
-        }
+        const target = rest[0]!;
         const shared: Omit<TransformImageRequest, "image_url" | "image_file_b64"> = {
-          width: parseIntOpt(parsed.values.width, "width"),
-          height: parseIntOpt(parsed.values.height, "height"),
-          format: parsed.values.format as TransformImageRequest["format"],
-          quality: parseIntOpt(parsed.values.quality, "quality"),
+          width: parseIntOpt(values.width, "width"),
+          height: parseIntOpt(values.height, "height"),
+          format: values.format as TransformImageRequest["format"],
+          quality: parseIntOpt(values.quality, "quality"),
+          fit: values.fit as TransformImageRequest["fit"],
+          upscale: values.upscale as boolean | undefined,
+          rotate: parseIntOpt(values.rotate, "rotate") as TransformImageRequest["rotate"],
           store,
         };
         if (isHttpUrl(target)) {
-          if (outPath && !parsed.values.json) {
+          if (outPath) {
             const bin = await client.imageTransformBinary({ image_url: target, ...shared }, callOpts);
             await emitOutput(outPath, bin.bytes, io);
-            if (outPath !== "-") {
-              io.stderr(`Saved ${outPath} (${bin.bytes.byteLength} bytes)\n`);
+            if (asJson && outPath !== "-") {
+              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+            } else if (outPath !== "-") {
+              logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            printJson(await client.imageTransform({ image_url: target, ...shared }, callOpts), io);
+            await emitJson(await client.imageTransform({ image_url: target, ...shared }, callOpts), undefined, io);
           }
         } else {
-          const data = await readFile(target);
-          const fileInput = { data, filename: basename(target), contentType: guessMimeType(target) };
-          if (outPath && !parsed.values.json) {
+          const fileInput = await readBinaryTarget(
+            target,
+            values.filename as string | undefined,
+            values["content-type"] as string | undefined,
+            io,
+          );
+          if (outPath) {
             const bin = await client.imageTransformFileBinary(fileInput, shared, callOpts);
             await emitOutput(outPath, bin.bytes, io);
-            if (outPath !== "-") {
-              io.stderr(`Saved ${outPath} (${bin.bytes.byteLength} bytes)\n`);
+            if (asJson && outPath !== "-") {
+              io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+            } else if (outPath !== "-") {
+              logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
             }
           } else {
-            printJson(await client.imageTransformFile(fileInput, shared, callOpts), io);
+            await emitJson(await client.imageTransformFile(fileInput, shared, callOpts), undefined, io);
           }
         }
         return 0;
       }
 
       case "transcribe": {
-        const target = rest[0];
-        if (!target) {
-          io.stderr("Usage: spork transcribe <url-or-file> [-o out.srt] [--format text|srt|vtt|json]\n");
-          return 1;
-        }
-        const fmt = parsed.values.format;
-        const wantRaw = !parsed.values.json && (fmt === "text" || fmt === "srt" || fmt === "vtt");
+        const target = rest[0]!;
+        const fmt = values.format as string | undefined;
+        const wantRaw = !asJson && (fmt === "text" || fmt === "srt" || fmt === "vtt");
+        const wantJsonOutput = asJson || fmt === "json";
         const shared: Omit<TranscribeAudioRequest, "response" | "audio_url" | "audio_b64"> = {
-          language: parsed.values.language,
-          task: parsed.values.task as TranscribeAudioRequest["task"],
+          language: values.language as string | undefined,
+          task: values.task as TranscribeAudioRequest["task"],
+          timestamps: values.timestamps as TranscribeAudioRequest["timestamps"],
+          vad_filter: values["vad-filter"] as boolean | undefined,
+          prompt: values.prompt as string | undefined,
           response_format: fmt as TranscribeAudioRequest["response_format"],
           store,
         };
         if (isHttpUrl(target)) {
           if (wantRaw) {
-            const raw = await client.transcribeRaw({ audio_url: target, ...shared }, callOpts);
+            const raw = await client.transcribeRaw(
+              { audio_url: target, ...shared, response_format: fmt as "text" | "srt" | "vtt" },
+              callOpts,
+            );
             await emitOutput(outPath, raw.text, io);
           } else {
             const res = await client.transcribe({ audio_url: target, ...shared }, callOpts);
-            if (parsed.values.json) {
-              printJson(res, io);
+            if (wantJsonOutput) {
+              await emitJson(res, outPath, io);
             } else {
               await emitOutput(outPath, res.text, io);
             }
           }
         } else {
-          const data = await readFile(target);
-          const fileInput = { data, filename: basename(target), contentType: guessMimeType(target) };
+          const fileInput = await readBinaryTarget(
+            target,
+            values.filename as string | undefined,
+            values["content-type"] as string | undefined,
+            io,
+          );
           if (wantRaw) {
-            const raw = await client.transcribeFileRaw(fileInput, shared, callOpts);
+            const raw = await client.transcribeFileRaw(
+              fileInput,
+              { ...shared, response_format: fmt as "text" | "srt" | "vtt" },
+              callOpts,
+            );
             await emitOutput(outPath, raw.text, io);
           } else {
             const res = await client.transcribeFile(fileInput, shared, callOpts);
-            if (parsed.values.json) {
-              printJson(res, io);
+            if (wantJsonOutput) {
+              await emitJson(res, outPath, io);
             } else {
               await emitOutput(outPath, res.text, io);
             }
@@ -461,59 +919,58 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
       case "generate": {
         const prompt = rest.join(" ").trim();
-        if (!prompt) {
-          io.stderr("Usage: spork generate <prompt> [-o art.png]\n");
-          return 1;
-        }
         const params: GenerateImageRequest = {
           prompt,
-          model: parsed.values.model as GenerateImageRequest["model"],
-          aspect_ratio: parsed.values["aspect-ratio"] as GenerateImageRequest["aspect_ratio"],
-          width: parseIntOpt(parsed.values.width, "width"),
-          height: parseIntOpt(parsed.values.height, "height"),
-          transparent_background: parsed.values.transparent,
+          model: values.model as GenerateImageRequest["model"],
+          aspect_ratio: values["aspect-ratio"] as GenerateImageRequest["aspect_ratio"],
+          width: parseIntOpt(values.width, "width"),
+          height: parseIntOpt(values.height, "height"),
+          transparent_background: values.transparent as boolean | undefined,
           store,
         };
-        if (outPath && !parsed.values.json) {
+        if (outPath) {
           const bin = await client.generateImageBinary(params, callOpts);
           await emitOutput(outPath, bin.bytes, io);
-          if (outPath !== "-") {
-            io.stderr(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credits)\n`);
+          if (asJson && outPath !== "-") {
+            io.stdout(`${JSON.stringify({ job_id: bin.jobId, credits_charged: bin.creditsCharged, bytes: bin.bytes.byteLength, content_type: bin.contentType, output_path: outPath }, null, 2)}\n`);
+          } else if (outPath !== "-") {
+            logSaved(`Saved ${outPath} (${bin.bytes.byteLength} bytes, ${bin.creditsCharged} credit${bin.creditsCharged === 1 ? "" : "s"})`);
           }
         } else {
-          printJson(await client.generateImage(params, callOpts), io);
+          await emitJson(await client.generateImage(params, callOpts), undefined, io);
         }
         return 0;
       }
 
       case "jobs": {
+        const toolRaw = values.tool as string | undefined;
+        const tool = toolRaw ? (TOOL_ALIASES[toolRaw] ?? (toolRaw as Tool)) : undefined;
         const res = await client.listJobs({
-          limit: parseIntOpt(parsed.values.limit, "limit"),
-          tool: parsed.values.tool as Tool | undefined,
-          status: parsed.values.status as JobStatus | undefined,
-          cursor: parsed.values.cursor,
+          limit: parseIntOpt(values.limit, "limit"),
+          tool,
+          status: values.status as JobStatus | undefined,
+          cursor: values.cursor as string | undefined,
         });
-        printJson(res, io);
+        await emitJson(res, outPath, io);
         return 0;
       }
 
       case "job": {
-        const id = rest[0];
-        if (!id) {
-          io.stderr("Usage: spork job <job_id>\n");
-          return 1;
+        await emitJson(await client.getJob(rest[0]!), outPath, io);
+        return 0;
+      }
+
+      case "download": {
+        const bin = await client.downloadJob(rest[0]!);
+        await emitOutput(outPath ?? "-", bin.bytes, io);
+        if (outPath && outPath !== "-") {
+          logSaved(`Downloaded ${outPath} (${bin.bytes.byteLength} bytes)`);
         }
-        printJson(await client.getJob(id), io);
         return 0;
       }
 
       case "delete": {
-        const id = rest[0];
-        if (!id) {
-          io.stderr("Usage: spork delete <job_id>\n");
-          return 1;
-        }
-        printJson(await client.deleteJob(id), io);
+        await emitJson(await client.deleteJob(rest[0]!), outPath, io);
         return 0;
       }
 

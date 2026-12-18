@@ -6,8 +6,8 @@ Official command-line interface for the [Spork](https://spork.run) media and web
 
 ```bash
 npm install -g @spork-run/cli
-# or run without installing:
-npx @spork-run/cli balance
+# or run in CI without prompting:
+npx -y @spork-run/cli balance
 ```
 
 Set your API key once:
