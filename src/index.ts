@@ -29,7 +29,7 @@ import {
 
 export { getCredentialsPath, type StoredOAuthCredentials } from "./auth.js";
 
-export const CLI_VERSION = "0.1.0";
+export const CLI_VERSION = "0.2.0";
 
 export interface CliIo {
   stdout: (chunk: string | Uint8Array) => void;

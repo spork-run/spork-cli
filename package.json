@@ -1,6 +1,6 @@
 {
   "name": "@spork-run/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "CLI for website screenshots, HTML to PDF via stdin, URL to Markdown/JSON, background removal, WebP/AVIF image transforms, Whisper SRT/VTT transcription, and FLUX.2.",
   "license": "MIT",
   "type": "module",
@@ -60,7 +60,7 @@
     "prepublishOnly": "npm run typecheck && npm run build"
   },
   "dependencies": {
-    "@spork-run/sdk": "^0.1.0"
+    "@spork-run/sdk": "^0.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

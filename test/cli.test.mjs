@@ -39,7 +39,7 @@ test("help and version work without API key", async () => {
 
   const v = captureIo();
   assert.equal(await runCli(["--version"], v.io), 0);
-  assert.equal(v.stdout().trim(), "0.1.0");
+  assert.equal(v.stdout().trim(), "0.2.0");
 });
 
 test("balance, markdown, and delete commands hit expected endpoints", async () => {
