@@ -3,7 +3,7 @@ FROM node:24-alpine AS builder
 WORKDIR /build
 COPY package*.json tsconfig.json ./
 COPY src ./src
-RUN npm ci && npm run build && npm prune --omit=dev
+RUN npm install --no-audit --no-fund && npm run build && npm prune --omit=dev
 
 FROM node:24-alpine
 
